@@ -39,7 +39,7 @@ scripts/build-relay-macos.sh
 
 - 托盘菜单与 macOS 菜单栏一致（状态/复制地址/复制令牌/退出），「打开状态窗口」可随时唤出地址与令牌面板；「开机自启」暂为 macOS 专属（LaunchAgents），Windows 菜单不显示该项
 - 令牌持久化在 `%APPDATA%\GuoyingRelay\token`，重装不变
-- 安装包由 CI 自动发布到上述固定 Release 页，每次迭代覆盖更新（页面永远只有当前一版的两平台附件，文件名含版本号）
+- 安装包由 CI 自动发布到上述固定 Release 页，每次迭代覆盖更新（页面永远只有当前一版的两平台附件，文件名含版本号）；各版本改了什么见 [CHANGELOG.md](CHANGELOG.md)，发布时全文渲染进 Release 说明的「变更记录」段
 
 **构建（本仓库，Git Bash）**：需 JDK 17 与 WiX 3.x（jpackage 出 msi 依赖 `candle`/`light`；可下载官方 `wix314-binaries.zip` 免安装解压后注入 PATH）：
 
