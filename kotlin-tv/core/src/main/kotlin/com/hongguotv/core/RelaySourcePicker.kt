@@ -13,6 +13,15 @@ package com.hongguotv.core
 object RelaySourcePicker {
     private val VVC_LABELS = setOf("bytevc2", "bvc2")
 
+    /** HEVC 家族标签：caps 里统一登记为 bytevc1（hevc 解码器存在与否）。 */
+    private val HEVC_LABELS = setOf("bytevc1", "bvc1", "hvc1", "hev1", "hevc", "h265")
+
+    /** AVC 家族标签：任何 ffmpeg 均可解，不需要 caps 登记。 */
+    private val AVC_LABELS = setOf("h264", "avc", "avc1", "avc3")
+
+    /** 会话创建接受的全部供给侧编码标签（TV 与伴机两端共用，防漂移）。 */
+    val KNOWN_CODEC_LABELS = VVC_LABELS + HEVC_LABELS + AVC_LABELS
+
     fun pick(raw: List<Rendition>, ladder: List<Rendition>): Rendition? =
         raw.filter { it.codec.lowercase() in VVC_LABELS && it.url.isNotBlank() }
             .maxByOrNull { it.quality }
@@ -21,9 +30,21 @@ object RelaySourcePicker {
                 .maxByOrNull { it.quality }
 
     /**
-     * 伴机 /health caps 判定。caps 为 null（字段缺失=老伴机）视为仅支持 bytevc2；
+     * 伴机 /health caps 判定。caps 为 null（字段缺失=老伴机，仅 VVC 管线）只放行 bytevc2；
      * 明确的空列表表示伴机 ffmpeg 能力探测失败，不支持任何编码。
+     * 标签按家族映射解码能力：h264/avc* 通用可解免查；hvc1/hev1/bytevc1 同属 HEVC 家族
+     * （caps=bytevc1）。此前按标签等值匹配，h264/hvc1 档被误判「伴机版本过旧」
+     * （2026-11-29 实机伴机 1.1.3 复现）。
      */
-    fun capsAllow(caps: List<String>?, codec: String): Boolean =
-        codec.lowercase() in (caps ?: listOf("bytevc2")).map(String::lowercase)
+    fun capsAllow(caps: List<String>?, codec: String): Boolean {
+        val label = codec.lowercase()
+        if (caps == null) return label in VVC_LABELS
+        if (caps.isEmpty()) return false
+        val available = caps.map(String::lowercase)
+        return when (label) {
+            in VVC_LABELS -> "bytevc2" in available
+            in HEVC_LABELS -> "bytevc1" in available
+            else -> true
+        }
+    }
 }
