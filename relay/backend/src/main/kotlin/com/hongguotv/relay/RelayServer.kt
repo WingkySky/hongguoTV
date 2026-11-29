@@ -2,6 +2,7 @@
 package com.hongguotv.relay
 
 import com.hongguotv.core.Mp4SampleTable
+import com.hongguotv.core.RelaySourcePicker
 import com.hongguotv.core.StreamInfo
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
@@ -155,11 +156,12 @@ class RelayServer(
                 ?.let { Base64.getDecoder().decode(it) }
         val quality = body.optString("quality").takeIf(String::isNotBlank) ?: "自动"
         // 供给侧编码标签：缺省按 bytevc2（老 TV 客户端无此字段，行为不变）；未知标签一律拒绝。
+        // 白名单与 caps 判定统一走 core RelaySourcePicker，避免两端词表漂移。
         val codec = body.optString("codec").takeIf(String::isNotBlank) ?: "bytevc2"
-        require(codec.lowercase() in setOf("bytevc2", "bvc2", "bytevc1", "bvc1", "hvc1", "hev1")) {
+        require(codec.lowercase() in RelaySourcePicker.KNOWN_CODEC_LABELS) {
             "不支持的编码标签：$codec"
         }
-        require(caps.any { it.equals(codec, ignoreCase = true) }) {
+        require(RelaySourcePicker.capsAllow(caps, codec)) {
             "伴机 ffmpeg 不支持该编码（版本过旧？）：$codec"
         }
         val session =
