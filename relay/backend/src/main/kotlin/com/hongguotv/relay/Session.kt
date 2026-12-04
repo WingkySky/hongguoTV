@@ -4,7 +4,6 @@ package com.hongguotv.relay
 import com.hongguotv.core.Mp4SampleTable
 import java.io.BufferedOutputStream
 import java.io.File
-import java.io.IOException
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -21,14 +20,14 @@ import kotlin.concurrent.thread
  * 世代计数用于让旧喂帧/守望线程在新一轮启动后静默退出，避免误报失败。
  */
 class Session(
-    val id: String,
+    override val id: String,
     val source: VideoSource,
     /** 音频回环服务专用取流通道：与喂帧线程物理隔离，避免共享取流状态的并发污染。文件模式不使用。 */
     val audioSource: VideoSource,
     private val table: Mp4SampleTable.Table,
     /** 带内扫描的真实随机访问点下标（stss 缺失时由 buildSession 扫描得出）。文件模式不使用。 */
     private val rapIndices: List<Int>,
-    val workDir: Path,
+    override val workDir: Path,
     private val audioUrl: String,
     private val ffmpegPath: String,
     private val encoder: String,
@@ -36,7 +35,15 @@ class Session(
     val codec: String = "bytevc2",
     /** 文件模式缓存上限；默认 [MAX_INPUT_BYTES]，测试注入小值以快速验证超限语义。 */
     private val inputLimitBytes: Long = MAX_INPUT_BYTES,
-) {
+    /** 管理器取消信号；下载每个分块前后及喂帧循环检查，stop/seek 不使用该信号。 */
+    private val cancelled: () -> Boolean = { false },
+    /** 文件缓存已落盘字节和源总大小；仅用于准备阶段进度展示，不暴露请求头或密钥。 */
+    private val onProgress: (read: Long, total: Long) -> Unit = { _, _ -> },
+    /** ffmpeg 即将启动时通知管理器进入 STARTING；seek 重启也属于同一会话。 */
+    private val onStarting: () -> Unit = {},
+    /** 会话自然完成或失败的唯一终态通知；STOPPED/取消及 seek 重启均不触发。 */
+    private val onTerminal: (State) -> Unit = {},
+) : SessionBackend {
     enum class State { RUNNING, COMPLETED, FAILED, STOPPED }
 
     private val fileMode = codec.lowercase() !in setOf("bytevc2", "bvc2")
@@ -55,14 +62,16 @@ class Session(
         private set
     @Volatile var startedAtMs = 0L
         private set
-    @Volatile var lastAccessMs = System.currentTimeMillis()
+    @Volatile override var lastAccessMs = System.currentTimeMillis()
 
     private val generation = AtomicLong(0)
     private val stopping = AtomicBoolean(false)
+    /** feed 与 watch 可能同时失败；独立 CAS 保证会话级终态回调最多一次。 */
+    private val terminalNotified = AtomicBoolean(false)
     private var process: Process? = null
     private var feedThread: Thread? = null
 
-    val alive: Boolean get() = state == State.RUNNING
+    override val alive: Boolean get() = state == State.RUNNING
     val indexFile: Path = workDir.resolve("index.m3u8")
 
     init {
@@ -72,13 +81,33 @@ class Session(
     /** 启动/重启转码；offsetSec 为点播进度目标（微秒换算见 TranscodeFeed.startIndex）。 */
     @Synchronized
     fun start(offsetSec: Double) {
+        if (stopping.get() || state == State.STOPPED) {
+            throw SessionCancelledException()
+        }
+        if (cancelled()) throw SessionCancelledException()
+        // 先让旧 feed/watch 世代失效，再停止旧进程，避免 seek 间隙收到旧进程退出码。
+        val gen = generation.incrementAndGet()
+        // seek 可从 COMPLETED/FAILED 重新启动；准备期间恢复 RUNNING，确保本次失败能写入状态。
+        state = State.RUNNING
+        failReason = null
         stopProcess()
+        if (cancelled()) throw SessionCancelledException()
         if (fileMode) {
             // 首次起播在会话创建线程上同步下载（与 VVC 路径的 readHeader/RAP 扫描同为秒级阻塞）；
             // seek 直接复用缓存文件，此处即时返回。
-            if (!ensureInput()) {
-                state = State.FAILED
-                failReason = "源体积超限（>${inputLimitBytes / (1 shl 20)}MB），伴机不缓存该集"
+            val inputReady = try {
+                ensureInput()
+            } catch (problem: Exception) {
+                // 取消可能表现为 source.close 引发的 IOException，统一还原为取消语义。
+                if (cancelled()) throw SessionCancelledException()
+                finish(State.FAILED, "输入缓存失败：${problem.message?.take(120)}")
+                throw problem
+            }
+            if (!inputReady) {
+                finish(
+                    State.FAILED,
+                    "源体积超限（>${inputLimitBytes / (1 shl 20)}MB），伴机不缓存该集",
+                )
                 return
             }
             // 保留 input.mp4（seek 复用），仅清理上一轮 HLS/日志/进度产物。
@@ -134,15 +163,30 @@ class Session(
                     index,
                 )
             }
-        val proc =
+        if (cancelled()) throw SessionCancelledException()
+        // 进程真正创建前才进入 STARTING；下载、采样表扫描和命令构建仍属于 PREPARING。
+        onStarting()
+        // onStarting 与 DELETE 可能竞争；回调返回后必须再检查，避免停止后仍创建进程。
+        if (stopping.get() || state == State.STOPPED || cancelled()) {
+            throw SessionCancelledException()
+        }
+        val proc = try {
             ProcessBuilder(command)
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.to(workDir.resolve("ffmpeg.log").toFile()))
                 .start()
+        } catch (problem: Exception) {
+            if (cancelled()) throw SessionCancelledException()
+            finish(State.FAILED, "ffmpeg 启动失败：${problem.message?.take(120)}", gen)
+            throw problem
+        }
+        if (cancelled()) {
+            runCatching { proc.destroyForcibly() }
+            throw SessionCancelledException()
+        }
         process = proc
         state = State.RUNNING
         failReason = null
-        val gen = generation.incrementAndGet()
         if (fileMode) {
             // 无喂帧线程；进度由 watch 从 -progress 产物解析（out_time_us）。
             // positionUs 已在命令构建时按吸附后的 seekSec 置初值，交由 watch 跟随。
@@ -155,14 +199,25 @@ class Session(
 
     /** seek = 按新起点重启转码。 */
     @Synchronized
-    fun seek(offsetSec: Double): Boolean {
+    override fun seek(offsetSec: Double): Boolean {
         if (stopping.get() || state == State.STOPPED) return false
         start(offsetSec)
         return true
     }
 
+    /** HLS、音频和状态访问只刷新本会话；旧 REST 仍可直接写 lastAccessMs。 */
+    override fun touch() {
+        lastAccessMs = System.currentTimeMillis()
+    }
+
+    /** 管理器状态快照；速度计算仍由 RelayServer 按原有 startedAtMs 算法负责。 */
+    override fun status(): SessionBackendStatus = SessionBackendStatus(
+        positionSec = positionUs / 1_000_000.0,
+        failReason = failReason,
+    )
+
     @Synchronized
-    fun stop() {
+    override fun stop() {
         stopping.set(true)
         state = State.STOPPED
         stopProcess()
@@ -178,6 +233,7 @@ class Session(
                 val stdin = BufferedOutputStream(raw, 1 shl 20)
                 var index = startIndex
                 while (index < samples.size && !stopping.get()) {
+                    if (cancelled()) throw SessionCancelledException()
                     // 聚合 ≤1MB 的连续样本为一次读，减少 range 请求数。
                     val start = samples[index].offset
                     var last = index
@@ -189,8 +245,11 @@ class Session(
                     if (last == index) last = index + 1
                     val spanEnd = samples[last - 1].offset + samples[last - 1].size
                     val blob = source.read(start, (spanEnd - start).toInt())
+                    // close() 解除阻塞读之后，取消信号必须阻止本轮样本继续写入 ffmpeg。
+                    if (cancelled()) throw SessionCancelledException()
                     for (i in index until last) {
                         if (stopping.get()) return
+                        if (cancelled()) throw SessionCancelledException()
                         val sample = samples[i]
                         val base = (sample.offset - start).toInt()
                         val chunk = blob.copyOfRange(base, base + sample.size)
@@ -203,13 +262,14 @@ class Session(
                     index = last
                 }
             }
-        } catch (problem: IOException) {
-            if (generation.get() != gen || stopping.get()) return
-            synchronized(this) {
-                if (state != State.RUNNING) return
-                state = State.FAILED
-                failReason = "喂帧失败：${problem.message?.take(120)}"
+        } catch (_: SessionCancelledException) {
+            // DELETE 已关闭共享取流并会停止会话；这里只结束旧喂帧线程，不能上报 FAILED。
+            if (generation.get() == gen && !stopping.get()) {
+                runCatching { proc.destroyForcibly() }
             }
+        } catch (problem: Exception) {
+            if (generation.get() != gen || stopping.get() || cancelled()) return
+            finish(State.FAILED, "喂帧失败：${problem.message?.take(120)}", gen)
             runCatching { proc.destroyForcibly() }
         } finally {
             debugEs?.close()
@@ -229,16 +289,28 @@ class Session(
             Thread.sleep(400)
         }
         val code = runCatching { proc.waitFor() }.getOrDefault(-1)
-        if (generation.get() != gen || stopping.get()) return
-        synchronized(this) {
-            if (state != State.RUNNING) return
-            if (code == 0) {
-                state = State.COMPLETED
-            } else {
-                state = State.FAILED
-                failReason = "ffmpeg 退出码 $code（详见会话目录 ffmpeg.log）"
-            }
+        if (generation.get() != gen || stopping.get() || cancelled()) return
+        if (code == 0) {
+            finish(State.COMPLETED, gen = gen)
+        } else {
+            finish(State.FAILED, "ffmpeg 退出码 $code（详见会话目录 ffmpeg.log）", gen)
         }
+    }
+
+    /**
+     * 统一自然终态：仅当前 ffmpeg 世代且会话仍在运行时接受结果。
+     * 状态写入与终态抢占在锁内完成，管理器回调在锁外执行且全会话仅一次；
+     * stop/取消不经过这里，seek 后旧进程的退出也不会误结束新会话。
+     */
+    private fun finish(newState: State, reason: String? = null, gen: Long = generation.get()) {
+        val notify = synchronized(this) {
+            if (stopping.get() || state != State.RUNNING || generation.get() != gen) return
+            if (cancelled()) return
+            state = newState
+            failReason = reason
+            terminalNotified.compareAndSet(false, true)
+        }
+        if (notify) onTerminal(newState)
     }
 
     /**
@@ -248,29 +320,41 @@ class Session(
     private fun ensureInput(): Boolean {
         workDir.toFile().mkdirs()
         val target = inputFile.toFile()
-        if (target.isFile && target.length() == source.total) return true
         try {
+            if (cancelled()) throw SessionCancelledException()
+            if (target.isFile && target.length() == source.total) {
+                onProgress(target.length(), source.total)
+                if (cancelled()) throw SessionCancelledException()
+                return true
+            }
             var over = false
             java.io.FileOutputStream(target).use { out ->
                 var offset = 0L
                 while (offset < source.total) {
+                    // 阻塞读前后都检查：close() 解除阻塞后不能把取消后的分块写入缓存或启动 ffmpeg。
+                    if (cancelled()) throw SessionCancelledException()
                     val n = minOf(1 shl 20, (source.total - offset).toInt())
                     val blob = source.read(offset, n)
+                    if (cancelled()) throw SessionCancelledException()
                     if (blob.isEmpty()) break
                     out.write(blob)
                     offset += blob.size
+                    onProgress(offset, source.total)
                     if (offset > inputLimitBytes) {
                         over = true
                         break
                     }
                 }
             }
+            // 最后一块写完与下载结束之间也可能收到 DELETE，必须在返回启动路径前再确认一次。
+            if (cancelled()) throw SessionCancelledException()
             if (over) {
                 target.delete()
                 return false
             }
             return target.length() == source.total
-        } catch (problem: IOException) {
+        } catch (problem: Exception) {
+            // 取消、IO 失败和运行时失败都不能留下会被下一次 seek 误复用的残缺 MP4。
             target.delete()
             throw problem
         }

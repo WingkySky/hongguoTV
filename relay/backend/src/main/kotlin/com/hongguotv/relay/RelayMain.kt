@@ -301,6 +301,8 @@ fun main(args: Array<String>) {
         println(
             "所选档位：${picked.quality}P ${picked.codec}（${picked.width}x${picked.height}）",
         )
+        // selftest 不是 HTTP 请求：buildSession 仍走 manager.createSync，阻塞准备并返回真实 Session；
+        // 正常服务的异步协议、逐会话 idle sweep 和退出清理继续由同一个 manager 负责。
         val session = server.buildSession(picked.toStreamInfo(), picked.codec)
         println("自测会话 ${session.id} 已启动：${publicBase}/hls/${session.id}/index.m3u8")
     }
