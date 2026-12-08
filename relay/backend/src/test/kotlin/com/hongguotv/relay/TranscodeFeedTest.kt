@@ -53,23 +53,11 @@ class TranscodeFeedTest {
 
     @Test
     fun `码率档位随分辨率`() {
-        assertEquals("1500k", TranscodeFeed.videoBitrate(table(emptyList()).let {
-            Mp4SampleTable.Table(it.fourcc, 360, 640, it.timescale, it.samples, it.syncSamples)
-        }))
-        assertEquals("5M", TranscodeFeed.videoBitrate(table(emptyList())))
-        assertEquals("8M", TranscodeFeed.videoBitrate(table(emptyList()).let {
-            Mp4SampleTable.Table(it.fourcc, 1080, 1920, it.timescale, it.samples, it.syncSamples)
-        }))
-        // 几何钳制：1080×1920 源按目标 1280 取 5M（与 720×1280 输出同档）。
-        assertEquals(
-            "5M",
-            TranscodeFeed.videoBitrate(
-                table(emptyList()).let {
-                    Mp4SampleTable.Table(it.fourcc, 1080, 1920, it.timescale, it.samples, it.syncSamples)
-                },
-                1280,
-            ),
-        )
+        // 新签名按「输出几何」传参：源尺寸钳制（如 1080×1920 → 720×1280）由 RelayGeometry
+        // 与 Session 完成后再传入，1080 源 → 5M 的行为由 SessionTest 覆盖。
+        assertEquals("1500k", TranscodeFeed.videoBitrate(360, 640))
+        assertEquals("5M", TranscodeFeed.videoBitrate(720, 1280))
+        assertEquals("8M", TranscodeFeed.videoBitrate(1080, 1920))
     }
 
     @Test
