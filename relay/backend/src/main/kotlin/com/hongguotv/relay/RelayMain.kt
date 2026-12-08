@@ -5,6 +5,7 @@
 package com.hongguotv.relay
 
 import com.hongguotv.core.ContentRepository
+import com.hongguotv.core.RelayGeometry
 import com.hongguotv.core.RelaySourcePicker
 import okhttp3.OkHttpClient
 import java.awt.Dialog
@@ -299,7 +300,9 @@ fun main(args: Array<String>) {
             )
         requireNotNull(picked) { "该集没有可转码的档位" }
         println(
-            "所选档位：${picked.quality}P ${picked.codec}（${picked.width}x${picked.height}）",
+            "所选档位：${picked.quality}P ${picked.codec}（${picked.width}x${picked.height}）" +
+                (RelayGeometry.outputSize(picked.width ?: 0, picked.height ?: 0)
+                    ?.let { " → 输出 ${it.width}×${it.height}" } ?: " → 输出透传"),
         )
         // selftest 不是 HTTP 请求：buildSession 仍走 manager.createSync，阻塞准备并返回真实 Session；
         // 正常服务的异步协议、逐会话 idle sweep 和退出清理继续由同一个 manager 负责。
