@@ -3851,10 +3851,14 @@ class MainActivity : Activity() {
         val label =
             buildString {
                 append(if (pick.quality > 0) "${pick.quality}P源" else "自动源")
-                // 实际输出几何：伴机把竖屏高钳制到 1280（720P 安全域），源≤1280 原样透传。
+                // 实际输出几何：与伴机转码共用 RelayGeometry，显示值与实际输出同源一致。
+                val sourceW = pick.width ?: 0
                 val sourceH = pick.height ?: 0
-                if (sourceH > 1280) append(" · 输出 720×1280")
-                else if (sourceH > 0 && (pick.width ?: 0) > 0) append(" · 输出 ${pick.width}×$sourceH")
+                val output = RelayGeometry.outputSize(sourceW, sourceH)
+                when {
+                    output != null -> append(" · 输出 ${output.width}×${output.height}")
+                    sourceH > 0 && sourceW > 0 -> append(" · 输出 $sourceW×$sourceH")
+                }
             }
         if (reuse != null) {
             if (!newProtocol)
