@@ -31,10 +31,10 @@ class SessionTest {
         )
     }
 
-    /** 10 样本 × 28 字节（2 个长度前缀 NALU），dts 5fps 步进 200ms。 */
-    private fun fakeTable() =
+    /** 10 样本 × 28 字节（2 个长度前缀 NALU），dts 5fps 步进 200ms；宽高可注入以覆盖几何矩阵。 */
+    private fun fakeTable(width: Int = 720, height: Int = 1280) =
         Mp4SampleTable.Table(
-            "bvc2", 720, 1280, 10_000,
+            "bvc2", width, height, 10_000,
             (0 until 10).map { Mp4SampleTable.Sample(it * 28L, 28, it * 200_000L, it * 200_000L) },
             listOf(0, 5),
         )
@@ -106,10 +106,11 @@ class SessionTest {
     private fun session(
         script: File,
         dir: File,
+        table: Mp4SampleTable.Table = fakeTable(),
         onStarting: () -> Unit = {},
         onTerminal: (Session.State) -> Unit = {},
     ) = Session(
-        "t1", FakeSource(280), FakeSource(280), fakeTable(), emptyList(), dir.toPath(),
+        "t1", FakeSource(280), FakeSource(280), table, emptyList(), dir.toPath(),
         "http://127.0.0.1:9/a/t1/audio.mp4", script.absolutePath, "libx264",
         onStarting = onStarting, onTerminal = onTerminal,
     )
@@ -118,6 +119,7 @@ class SessionTest {
     private fun fileSession(
         script: File,
         dir: File,
+        table: Mp4SampleTable.Table = fakeTable(),
         total: Long = 2L * (1 shl 20),
         limit: Long = Session.MAX_INPUT_BYTES,
         source: VideoSource = FakeSource(total),
@@ -126,7 +128,7 @@ class SessionTest {
         onStarting: () -> Unit = {},
         onTerminal: (Session.State) -> Unit = {},
     ) = Session(
-        "t1", source, source, fakeTable(), emptyList(), dir.toPath(),
+        "t1", source, source, table, emptyList(), dir.toPath(),
         "http://127.0.0.1:9/a/t1/audio.mp4", script.absolutePath, "libx264", "bytevc1", limit,
         cancelled, onProgress, onStarting, onTerminal,
     )
@@ -172,6 +174,39 @@ class SessionTest {
         assertTrue(args.contains("libx264"))
         assertTrue(args.contains("pipe:0"))
         assertEquals(1, File(temp.root, "args-fast.log").readLines().size / 2) // pid+args 成对
+    }
+
+    @Test
+    fun `pipe 模式 1080P 源输出钳制 720x1280 且码率归位 5M`() {
+        val dir = temp.newFolder("pipe-1080")
+        val target = session(fakeFfmpeg(slow = false), dir, table = fakeTable(1080, 1920))
+        eventually { target.state == Session.State.COMPLETED }
+        val args = File(temp.root, "args-fast.log").readText()
+        assertTrue(args.contains("-vf scale=720:1280"))
+        assertTrue(args.contains("-b:v 5M"))
+        assertFalse(args.contains("8M"))
+    }
+
+    @Test
+    fun `文件模式 1080P 源显式钳制输出几何`() {
+        val dir = temp.newFolder("file-1080")
+        val target = fileSession(fakeFfmpeg(slow = false), dir, table = fakeTable(1080, 1920))
+        // 文件模式不喂 stdin，假 ffmpeg 的 cat 要等 stdin EOF 才退出：等命令日志而非 COMPLETED。
+        eventually { File(temp.root, "args-fast.log").readLines().size >= 2 }
+        val args = File(temp.root, "args-fast.log").readText()
+        assertTrue(args.contains("-vf scale=720:1280"))
+        assertTrue(args.contains("-b:v 5M"))
+        assertFalse(args.contains("8M"))
+        target.stop()
+    }
+
+    @Test
+    fun `源尺寸未知回退自适应表达式`() {
+        val dir = temp.newFolder("pipe-unknown")
+        val target = session(fakeFfmpeg(slow = false), dir, table = fakeTable(0, 0))
+        eventually { target.state == Session.State.COMPLETED }
+        val args = File(temp.root, "args-fast.log").readText()
+        assertTrue(args.contains("-vf scale=-16:min(ih\\,1280)"))
     }
 
     @Test
@@ -565,6 +600,8 @@ class SessionTest {
         assertTrue(firstArgs.contains("-ss 0.0"))
         assertFalse(firstArgs.contains("-f vvc"))
         assertFalse(firstArgs.contains("pipe:0"))
+        // 已安全几何（720×1280）不缩放：命令不含 -vf。
+        assertFalse(firstArgs.contains("-vf"))
         // seek：缓存文件保留、命令换成吸附后的 -ss（假表 sync=[0,5]、5fps → 1.5s 吸附到 1.0s
         // 关键帧），不重新下载（长度不变即复用）。
         assertTrue(target.seek(1.5))

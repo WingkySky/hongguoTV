@@ -72,6 +72,8 @@ class MainActivity : Activity() {
     @Volatile private var relaySessionId: String? = null
     @Volatile private var relaySessionHost: String? = null
     private var relaySourceStartedRequest: String? = null
+    // 伴机源解码失败（3000..4999）的延迟重试标记：每轮伴机起播重置，限一次，防瞬态失败直接落面板。
+    private var relayDecodeRetried = false
     private var reusableRelayWait: ReusableRelayWait? = null
     // 本次 playEpisode 已消费的复用资格只交给随后的伴机兜底；直接播放成功后立即废弃并删除。
     private var relayReuseForFailure: ReusableRelayWait? = null
@@ -3851,10 +3853,14 @@ class MainActivity : Activity() {
         val label =
             buildString {
                 append(if (pick.quality > 0) "${pick.quality}P源" else "自动源")
-                // 实际输出几何：伴机把竖屏高钳制到 1280（720P 安全域），源≤1280 原样透传。
+                // 实际输出几何：与伴机转码共用 RelayGeometry，显示值与实际输出同源一致。
+                val sourceW = pick.width ?: 0
                 val sourceH = pick.height ?: 0
-                if (sourceH > 1280) append(" · 输出 720×1280")
-                else if (sourceH > 0 && (pick.width ?: 0) > 0) append(" · 输出 ${pick.width}×$sourceH")
+                val output = RelayGeometry.outputSize(sourceW, sourceH)
+                when {
+                    output != null -> append(" · 输出 ${output.width}×${output.height}")
+                    sourceH > 0 && sourceW > 0 -> append(" · 输出 $sourceW×$sourceH")
+                }
             }
         if (reuse != null) {
             if (!newProtocol)
@@ -4100,6 +4106,7 @@ class MainActivity : Activity() {
                 // 同一请求的状态轮询只返回一次成功；额外回调不得重复 setMediaSource/prepare。
                 if (relaySourceStartedRequest == requestId) return@work
                 relaySourceStartedRequest = requestId
+                relayDecodeRetried = false
                 relayWaiting = false
                 // 成功以服务端返回的实际 ID 为准；老伴机 200 的 ID 可能与预生成意图不同。
                 registerCreatedRelaySession(requestId, result.sessionId, relayStore.host)
@@ -4146,7 +4153,33 @@ class MainActivity : Activity() {
                         }
 
                         override fun onPlayerError(error: PlaybackException) {
-                            if (active()) playerFailure(error)
+                            if (!active()) return
+                            // 伴机流解码失败（3000..4999）：连播切集瞬间 MTK 旧解码器实例尚未归还
+                            // 硬件资源，新解码器初始化报 GRM「No Enough Resource」的瞬态竞争
+                            // （2026-12-09 实机复现，720×1280 格式初始化全部成功，非码流问题）。
+                            // 延迟后对同一伴机源重试一次——会话仍在转码，HLS 复用零成本；重试成功
+                            // 不落 learnFailure，避免瞬态失败被持久化成能力黑名单。仍失败交回
+                            // playerFailure 走既有面板（relayAttempted 已置位，不会循环重试伴机）。
+                            if (error.errorCode in 3000..4999 && !relayDecodeRetried) {
+                                relayDecodeRetried = true
+                                android.util.Log.w(
+                                    "HongguoTV",
+                                    "Relay decode error (${error.errorCode}); retrying same relay source in 2s",
+                                )
+                                playbackText.text = "伴机解码等待资源释放，即将重试…"
+                                progressBar.visibility = View.VISIBLE
+                                p.stop()
+                                playbackText.postDelayed(
+                                    {
+                                        if (generation != ticket || relaySessionId != result.sessionId || player !== p)
+                                            return@postDelayed
+                                        startRelaySource(p, result.hlsUrl, requestedId, position, result.qualityLabel)
+                                    },
+                                    2_000,
+                                )
+                                return
+                            }
+                            playerFailure(error)
                         }
                     }
                 playerListener = relayListener

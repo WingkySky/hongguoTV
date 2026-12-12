@@ -2,6 +2,7 @@
 package com.hongguotv.relay
 
 import com.hongguotv.core.Mp4SampleTable
+import com.hongguotv.core.RelayGeometry
 import java.io.BufferedOutputStream
 import java.io.File
 import java.nio.file.Path
@@ -120,25 +121,34 @@ class Session(
         }
         startedAtMs = System.currentTimeMillis()
         val index = indexFile.toString()
+        // 输出几何统一：显式目标优先（RelayGeometry 与 TV 端标签共用）；源尺寸未知回退自适应
+        // 表达式（自适应实际解码尺寸，仍保证 MTK 16 对齐安全）；已安全几何不加滤镜。
+        val output = RelayGeometry.outputSize(table.width, table.height)
+        val geometryArgs = when {
+            output != null -> listOf("-vf", "scale=${output.width}:${output.height}")
+            table.width <= 0 || table.height <= 0 -> listOf("-vf", RelayGeometry.FALLBACK_FILTER)
+            else -> emptyList()
+        }
+        val bitrate = if (output != null) {
+            TranscodeFeed.videoBitrate(output.width, output.height)
+        } else {
+            TranscodeFeed.videoBitrate(table.width, table.height)
+        }
         val command =
             if (fileMode) {
                 // seek 目标吸附到关键帧：音视频落点一致，HLS 分段时间轴才不会出现
                 // 重叠/空洞（seek 后音画越播越歪的根因，2026-11-28 实测复现）。
+                // 音频重编码 AAC：流复制在 seek 后时间轴会与视频分段错位，重编码让音视频
+                // 时间戳同源严格对齐。
                 val seekSec = TranscodeFeed.seekSeconds(table, seekSync, offsetSec)
                 positionUs = (seekSec * 1_000_000).toLong()
-                // 输出几何钳制：竖屏高 >1280 时降到 720×1280（bytevc2 时代电视端长期验证的
-                // 安全几何）。MTK AVC 硬解竖屏 H.264 有平台缺陷：宽度非 16 倍数时按对齐垃圾
-                // 列重复渲染（1080 宽=2 幅、718 宽=3 幅，2026-11-28 实机确认），因此宽度用
-                // -16 取整到 16 倍数（分家 1080×1928 源会算出 718，正是三幅堆叠的根因）；
-                // 横屏源 ih≤1280 不缩放不放大。音频重编码 AAC：流复制在 seek 后时间轴会
-                // 与视频分段错位，重编码让音视频时间戳同源严格对齐。
                 listOf(
                     ffmpegPath, "-hide_banner", "-loglevel", "error", "-nostdin",
                     "-ss", seekSec.toString(),
                     "-i", inputFile.toString(),
                     "-map", "0:v:0", "-map", "0:a:0?",
-                    "-vf", "scale=-16:min(ih\\,1280)",
-                    "-c:v", encoder, "-b:v", TranscodeFeed.videoBitrate(table, 1280), "-g", "50",
+                    *geometryArgs.toTypedArray(),
+                    "-c:v", encoder, "-b:v", bitrate, "-g", "50",
                     "-c:a", "aac", "-b:a", "160k",
                     "-progress", progressFile.toString(),
                     "-f", "hls", "-hls_time", "2", "-hls_list_size", "0",
@@ -155,7 +165,8 @@ class Session(
                     "-f", "vvc", "-r", TranscodeFeed.frameRate(table), "-i", "pipe:0",
                     "-ignore_unknown", "-i", audioUrl,
                     "-map", "0:v", "-map", "1:a",
-                    "-c:v", encoder, "-b:v", TranscodeFeed.videoBitrate(table), "-g", "50",
+                    *geometryArgs.toTypedArray(),
+                    "-c:v", encoder, "-b:v", bitrate, "-g", "50",
                     "-c:a", "copy",
                     "-f", "hls", "-hls_time", "2", "-hls_list_size", "0",
                     "-hls_playlist_type", "event",

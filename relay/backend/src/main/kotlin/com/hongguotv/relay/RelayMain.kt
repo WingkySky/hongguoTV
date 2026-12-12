@@ -5,6 +5,7 @@
 package com.hongguotv.relay
 
 import com.hongguotv.core.ContentRepository
+import com.hongguotv.core.RelayGeometry
 import com.hongguotv.core.RelaySourcePicker
 import okhttp3.OkHttpClient
 import java.awt.Dialog
@@ -13,6 +14,7 @@ import java.awt.Frame
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.Proxy
 import java.net.URI
 import java.nio.file.Path
 import java.nio.file.Paths
@@ -23,7 +25,7 @@ import javax.jmdns.ServiceInfo
 import javax.swing.JOptionPane
 import kotlin.concurrent.thread
 
-const val VERSION = "1.1.4"
+const val VERSION = "1.1.6"
 
 private const val IDLE_TIMEOUT_MS = 10 * 60_000L
 
@@ -77,12 +79,10 @@ fun main(args: Array<String>) {
     workRoot.toFile().mkdirs()
     workRoot.toFile().listFiles()?.forEach { it.deleteRecursively() } // 清上次残留
 
-    val http =
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .callTimeout(60, TimeUnit.SECONDS)
-            .build()
+    // 取流客户端强制直连：伴机是局域网服务进程，与 TV 端同为直连语义，不跟随宿主机 GUI
+    // 系统代理（macOS 上 JDK 默认 ProxySelector 实测会返回宿主代理地址，宿主代理退出后取流
+    // 全部撞死代理导致转码会话失败，2026-12-09 实测复现）。更新检查见 updateCheckHttp。
+    val http = directStreamHttp()
     val manager = SessionManager(workRoot)
 
     val appRoot = RelayLocations.appRoot(
@@ -181,7 +181,7 @@ fun main(args: Array<String>) {
         System.getenv("GUOYING_UPDATE_BASE")?.takeIf { it.isNotBlank() }
             ?: System.getProperty("guoying.updateBase")
             ?: "https://github.com/WingkySky/hongguoTV/releases/download/relay-stable/"
-    val updater = RelayUpdater(http, updateBase, VERSION, RelayLocations.updatesDir(home, System.getenv("APPDATA")))
+    val updater = RelayUpdater(updateCheckHttp(), updateBase, VERSION, RelayLocations.updatesDir(home, System.getenv("APPDATA")))
     fun updateStatus(text: String, notify: Boolean = false, error: Boolean = false) {
         println(text)
         tray?.status(text, notify, error)
@@ -290,7 +290,7 @@ fun main(args: Array<String>) {
 
     selftest?.let { episode ->
         println("自测模式：解析 $episode …")
-        val repo = ContentRepository()
+        val repo = ContentRepository(http = directContentHttp())
         // 两级选档与 TV 端 relayOpen 同策略：bytevc2 优先，否则 ladder 最高档（新供给形态兜底）。
         val picked =
             RelaySourcePicker.pick(
@@ -299,7 +299,9 @@ fun main(args: Array<String>) {
             )
         requireNotNull(picked) { "该集没有可转码的档位" }
         println(
-            "所选档位：${picked.quality}P ${picked.codec}（${picked.width}x${picked.height}）",
+            "所选档位：${picked.quality}P ${picked.codec}（${picked.width}x${picked.height}）" +
+                (RelayGeometry.outputSize(picked.width ?: 0, picked.height ?: 0)
+                    ?.let { " → 输出 ${it.width}×${it.height}" } ?: " → 输出透传"),
         )
         // selftest 不是 HTTP 请求：buildSession 仍走 manager.createSync，阻塞准备并返回真实 Session；
         // 正常服务的异步协议、逐会话 idle sweep 和退出清理继续由同一个 manager 负责。
@@ -320,6 +322,34 @@ fun main(args: Array<String>) {
     println("Ctrl-C 退出并清理会话")
     Thread.currentThread().join()
 }
+
+/**
+ * 伴机取流直连客户端：局域网服务进程不跟随宿主机 GUI 系统代理。macOS 上 JDK 默认
+ * ProxySelector 实测会返回宿主代理地址（即使未设置任何系统属性），宿主代理进程退出后
+ * 取流全部撞死代理导致转码会话失败（2026-12-09 实测复现）；伴机取流与 TV 端同为直连
+ * 语义。更新检查不走此客户端（见 [updateCheckHttp]）。
+ */
+internal fun directStreamHttp(): OkHttpClient = OkHttpClient.Builder()
+    .connectTimeout(15, TimeUnit.SECONDS)
+    .readTimeout(30, TimeUnit.SECONDS)
+    .callTimeout(60, TimeUnit.SECONDS)
+    .proxy(Proxy.NO_PROXY)
+    .build()
+
+/** 更新检查客户端：保留默认 ProxySelector 跟随宿主代理——GitHub 直连在国内不稳，宿主
+ *  代理健康时经其转发更有利；代理死掉时连接立即被拒（快速失败），不影响主功能。 */
+internal fun updateCheckHttp(): OkHttpClient = OkHttpClient.Builder()
+    .connectTimeout(15, TimeUnit.SECONDS)
+    .readTimeout(30, TimeUnit.SECONDS)
+    .callTimeout(60, TimeUnit.SECONDS)
+    .build()
+
+/**
+ * 内容 API 直连客户端：在 core 默认客户端基础上派生（保留 ttwid Cookie 罐与超时配置），
+ * 仅强制直连。原因同 [directStreamHttp]；TV 端 core 行为不变，本函数只服务伴机侧诊断。
+ */
+internal fun directContentHttp(): OkHttpClient =
+    ContentRepository().http.newBuilder().proxy(Proxy.NO_PROXY).build()
 
 private fun isAlreadyRunning(port: Int): Boolean =
     runCatching {
