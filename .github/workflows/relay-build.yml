@@ -111,8 +111,9 @@ jobs:
     name: 发布到固定 relay-stable Release
     needs: build
     # 只在 fork 仓库发布：上游（源仓库）跑 CI 只验证构建，publish 自动跳过
-    # （上游 GITHUB_TOKEN 默认无 Releases 写权限，固定 Release 属于 fork）
-    if: github.repository == 'WingkySky/hongguoTV'
+    # （上游 GITHUB_TOKEN 默认无 Releases 写权限，固定 Release 属于 fork）；
+    # PR 只做构建检查，不发布，避免未合并分支的制品覆盖 relay-stable
+    if: github.repository == 'WingkySky/hongguoTV' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: write
