@@ -105,11 +105,10 @@ internal class OpenedStream(
 }
 
 /**
- * 阶梯非空但没有任何一档能被本机解码（bytevc2 锁定集的确定性结果）：重试只会得到同一结果，
- * 上层不应再进入自动恢复预算；手动重试保留（服务端转码推进后该集供给可能翻转为 bytevc1）。
+ * 阶梯非空但没有任何一档能被本机解码（bytevc2 锁定集或无可用档位的确定性结果）：
+ * 异常定义在 core 供内容解析与播放层共用，这里以别名兼容 app 内既有引用。
  */
-internal class NoPlayableQualityException :
-    java.io.IOException("本集没有本机可解码的清晰度")
+internal typealias NoPlayableQualityException = com.hongguotv.core.NoPlayableQualityException
 
 /**
  * 试播后移换集：候选集固定为前三集（绝对上限，试播兜底不无限后移），从 start 集起依次尝试，
@@ -148,15 +147,17 @@ internal fun openStream(
     speculative: Boolean = false,
     supportsTrack: (VideoTracks.Track?) -> Boolean,
 ): OpenedStream? {
-    val ladder = repository.streamLadder(id, metadataAhead, speculative)
+    val ladder = repository.streamLadder(id, metadataAhead, speculative, collectQuality = true)
     fun tryOrder(order: List<Rendition>, trackCheck: (VideoTracks.Track?) -> Boolean): OpenedStream? {
         for (rendition in order) {
             val video = RemoteVideo(http, rendition.toStreamInfo())
             try {
                 video.prepare(initialBytes)
                 val track = video.trackInfo()
-                if (trackCheck(track))
+                if (trackCheck(track)) {
+                    QualityDiagnostics.remember(video, ladder, rendition)
                     return OpenedStream(video, rendition, ladder.renditions, track)
+                }
                 Log.i(
                     "HongguoTV",
                     "Skipped ${rendition.quality}P ${rendition.codec}: coded ${track?.width}x${track?.height} beyond decoder capability",
